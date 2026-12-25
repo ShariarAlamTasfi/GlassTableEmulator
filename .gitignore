@@ -1,0 +1,23 @@
+# IDE configurations
+.idea
+.vscode
+.ide
+
+# Experiment outputs & generated runtime state
+expTest
+exp
+rfkeys
+
+# Executables & binaries
+**/*.exe
+
+# Large / generated artifacts
+**/*.zip
+**/*.out
+**/*.csv
+**/*.db
+**/*.log
+**/*.pdf
+
+# macOS hidden files
+.DS_Store
