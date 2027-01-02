@@ -11,6 +11,7 @@ param(
     [int]$FaultRate = 50,
     [int]$BatchSize = 8,
     [int]$Concurrency = 8,
+    [int]$AccountNum = 0,
     [int]$TimeoutMs = 4000,
     [int]$BlockIntervalMs = 200,
     [string]$CsvPath = "",
@@ -119,6 +120,7 @@ foreach ($m in $Modes) {
         $TxSrcType = if ([string]::IsNullOrWhiteSpace($CsvPath)) { "random_source" } else { "rfchain_csv_source" }
         $CsvFwd = $CsvPath -replace '\\', '/'
         $EffFault = if ($m -eq "nm") { 0 } else { $FaultRate }
+        $EffAccounts = if ($AccountNum -gt 0) { $AccountNum } else { [Math]::Max(24, 12 * $Shards) }
 
         $CfgYaml = @"
 system:
@@ -141,7 +143,7 @@ system:
     broker_num: $Brokers
     broker_liquid: "1000000000"
     account_genesis: "10000000"
-    account_num: 12
+    account_num: $EffAccounts
     fault_rate: $EffFault
     fault_modes: [ "wrong_value", "wrong_receiver", "withhold" ]
     seed: 42

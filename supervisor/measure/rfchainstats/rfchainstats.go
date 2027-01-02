@@ -119,6 +119,13 @@ func (s *RFChainStats) UpdateMeasureRecord(msg *rpcserver.WrappedMsg) error {
 	return nil
 }
 
+func (s *RFChainStats) MarkWorkloadStart() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.startTime = time.Now()
+}
+
 func (s *RFChainStats) RecordOutcome(o TxOutcome) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

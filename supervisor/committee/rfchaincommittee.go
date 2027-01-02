@@ -104,8 +104,11 @@ type RFChainCommittee struct {
 	mode             string
 	dynamic          bool
 	lastTrafficByKey map[string][2]uint64
-	faultBrokerIDs   map[string]bool
-	lastEpochCheck   time.Time
+	faultBrokerIDs     map[string]bool
+	lastEpochCheck     time.Time
+	msReservePending   int
+	msRepChangePending int
+	deferredMSMutates  []rfchain.Command
 }
 
 func NewRFChainCommittee(
@@ -194,7 +197,8 @@ func (c *RFChainCommittee) SendTxsAndConsensus(ctx context.Context) error {
 	switch c.phase {
 	case "boot":
 		c.bootTicks++
-		if c.bootTicks < 15 {
+		needTicks := max(15, int(c.cfg.ShardNum)*4)
+		if c.bootTicks < needTicks {
 			return nil
 		}
 
@@ -205,6 +209,9 @@ func (c *RFChainCommittee) SendTxsAndConsensus(ctx context.Context) error {
 
 	case "running":
 		c.pollWithholdTimeouts(ctx)
+		if err := c.flushDeferredMSMutates(ctx); err != nil {
+			return err
+		}
 
 		if c.dynamic {
 			if !c.CheckEpochSyncAndMark() {
@@ -369,6 +376,7 @@ func (c *RFChainCommittee) handleReceipt(ctx context.Context, rec *message.RFCha
 			slog.InfoContext(ctx, "rfchain cluster ready, starting workload",
 				"mode", c.mode, "dynamic", c.dynamic, "txs", c.unsentTxNum)
 			c.partitionRunner.lastRunTime = time.Now()
+			c.stats.MarkWorkloadStart()
 			c.phase = "running"
 		}
 
@@ -412,9 +420,13 @@ func (c *RFChainCommittee) handleReceipt(ctx context.Context, rec *message.RFCha
 		})
 
 	case "reserved":
+		if c.msReservePending > 0 {
+			c.msReservePending--
+		}
+
 		ps, ok := c.activePayments[ev.ID]
 		if !ok {
-			return nil
+			return c.flushDeferredMSMutates(ctx)
 		}
 
 		cp := cert
@@ -431,7 +443,11 @@ func (c *RFChainCommittee) handleReceipt(ctx context.Context, rec *message.RFCha
 		rfchain.SignCommand(&cmd, c.mat.AccountKeys[ps.terms.Sender])
 		rfchain.SignBrokerCommand(&cmd, c.brokers[ps.terms.Broker].key)
 
-		return c.sendCmdsToShard(ctx, c.shardIDFromDomain(ps.terms.Source), []rfchain.Command{cmd})
+		if err := c.sendCmdsToShard(ctx, c.shardIDFromDomain(ps.terms.Source), []rfchain.Command{cmd}); err != nil {
+			return err
+		}
+
+		return c.flushDeferredMSMutates(ctx)
 
 	case "source_paid":
 		ps, ok := c.activePayments[ev.ID]
@@ -504,7 +520,7 @@ func (c *RFChainCommittee) handleReceipt(ctx context.Context, rec *message.RFCha
 			Proofs:  []rfchain.Certificate{cp},
 		}
 
-		return c.sendCmdsToManager(ctx, []rfchain.Command{cmd})
+		return c.enqueueMSRepMutate(ctx, cmd)
 
 	case "closed":
 		ps, ok := c.activePayments[ev.ID]
@@ -534,9 +550,13 @@ func (c *RFChainCommittee) handleReceipt(ctx context.Context, rec *message.RFCha
 			Proofs:  []rfchain.Certificate{*ps.sourceCert, cp},
 		}
 
-		return c.sendCmdsToManager(ctx, []rfchain.Command{cmd})
+		return c.enqueueMSRepMutate(ctx, cmd)
 
 	case "compensation_authorized":
+		if c.msRepChangePending > 0 {
+			c.msRepChangePending--
+		}
+
 		ps, ok := c.activePayments[ev.ID]
 		if !ok {
 			return nil
@@ -593,9 +613,13 @@ func (c *RFChainCommittee) handleReceipt(ctx context.Context, rec *message.RFCha
 			Proofs:  []rfchain.Certificate{cp},
 		}
 
-		return c.sendCmdsToManager(ctx, []rfchain.Command{cmd})
+		return c.enqueueMSRepMutate(ctx, cmd)
 
 	case "finished":
+		if c.msRepChangePending > 0 {
+			c.msRepChangePending--
+		}
+
 		ps, ok := c.activePayments[ev.ID]
 		if !ok {
 			return nil
@@ -619,6 +643,10 @@ func (c *RFChainCommittee) handleReceipt(ctx context.Context, rec *message.RFCha
 		c.finishPayment(ps, "compensated", reason)
 
 	case "cancelled":
+		if c.msRepChangePending > 0 {
+			c.msRepChangePending--
+		}
+
 		ps, ok := c.activePayments[ev.ID]
 		if !ok {
 			return nil
@@ -734,8 +762,27 @@ func (c *RFChainCommittee) fillQueue() error {
 	return nil
 }
 
+func (c *RFChainCommittee) enqueueMSRepMutate(ctx context.Context, cmd rfchain.Command) error {
+	c.deferredMSMutates = append(c.deferredMSMutates, cmd)
+	return c.flushDeferredMSMutates(ctx)
+}
+
+func (c *RFChainCommittee) flushDeferredMSMutates(ctx context.Context) error {
+	if len(c.deferredMSMutates) == 0 || c.msReservePending > 0 {
+		return nil
+	}
+
+	batch := c.deferredMSMutates
+	c.deferredMSMutates = nil
+	c.msRepChangePending += len(batch)
+
+	return c.sendCmdsToManager(ctx, batch)
+}
+
 func (c *RFChainCommittee) dispatchWave(ctx context.Context) error {
 	remaining := make([]rfQueuedTx, 0, len(c.txQueue))
+	shardBatches := make(map[int64][]rfchain.Command)
+	mgrBatch := make([]rfchain.Command, 0)
 
 	for _, qt := range c.txQueue {
 		if len(c.activePayments)+len(c.activeTransfers) >= c.cfg.RFChain.WaveConcurrency {
@@ -756,9 +803,8 @@ func (c *RFChainCommittee) dispatchWave(ctx context.Context) error {
 		dstDom := rfchain.DomainName(dstShard, c.cfg.RFChain.ManagerShardID)
 		nonce := c.nonces[senderID]
 
-		c.senderBusy[senderID] = true
-
 		if srcShard == dstShard {
+			c.senderBusy[senderID] = true
 			terms := rfchain.PaymentTerms{
 				ID:          qt.id,
 				Source:      srcDom,
@@ -781,14 +827,19 @@ func (c *RFChainCommittee) dispatchWave(ctx context.Context) error {
 				Payment: &terms,
 			}
 			rfchain.SignCommand(&cmd, c.mat.AccountKeys[senderID])
-
-			if err := c.sendCmdsToShard(ctx, srcShard, []rfchain.Command{cmd}); err != nil {
-				return err
-			}
+			shardBatches[srcShard] = append(shardBatches[srcShard], cmd)
 
 			continue
 		}
 
+		// Pause new cross-shard reservations while broker reputation mutations are settling on MS
+		// so supervisor broker selection never drifts from MS committed policy.
+		if c.msRepChangePending > 0 || len(c.deferredMSMutates) > 0 {
+			remaining = append(remaining, qt)
+			continue
+		}
+
+		c.senderBusy[senderID] = true
 		brokerID := c.selectEligibleBroker(qt.value)
 		if brokerID == "" {
 			terms := rfchain.PaymentTerms{
@@ -813,10 +864,7 @@ func (c *RFChainCommittee) dispatchWave(ctx context.Context) error {
 				Payment: &terms,
 			}
 			rfchain.SignCommand(&cmd, c.mat.AccountKeys[senderID])
-
-			if err := c.sendCmdsToManager(ctx, []rfchain.Command{cmd}); err != nil {
-				return err
-			}
+			mgrBatch = append(mgrBatch, cmd)
 
 			continue
 		}
@@ -850,13 +898,23 @@ func (c *RFChainCommittee) dispatchWave(ctx context.Context) error {
 			Payment: &terms,
 		}
 		rfchain.SignCommand(&cmd, c.mat.AccountKeys[senderID])
+		c.msReservePending++
+		mgrBatch = append(mgrBatch, cmd)
+	}
 
-		if err := c.sendCmdsToManager(ctx, []rfchain.Command{cmd}); err != nil {
+	c.txQueue = remaining
+
+	for sid, batch := range shardBatches {
+		if err := c.sendCmdsToShard(ctx, sid, batch); err != nil {
 			return err
 		}
 	}
 
-	c.txQueue = remaining
+	if len(mgrBatch) > 0 {
+		if err := c.sendCmdsToManager(ctx, mgrBatch); err != nil {
+			return err
+		}
+	}
 
 	return nil
 }
